@@ -670,7 +670,7 @@ class StockStore:
             raise StockError("Цена не может быть отрицательной.")
         items = [(pid, qty) for pid, qty in r.items if qty > 0]
         if not items:
-            raise StockError("Добавьте в техкарту хотя бы один цветок или упаковку.")
+            raise StockError("Добавьте в букет хотя бы один цветок или упаковку.")
         codes = self._check_codes("recipe", r.id, r.barcode)
         if r.id:
             self.conn.execute("UPDATE recipes SET title=?, price=?, active=?, in_bot=? WHERE id=?",

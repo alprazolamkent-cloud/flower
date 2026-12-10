@@ -561,7 +561,7 @@ def test_work_phone_assemble_and_stock(db):
     from app.stock import Product, Recipe
     db.link_work_phone(db.work_phone_code(), CHAT_ID, NOW)
     flow = ClientFlow(db, "Страна Чудес")
-    assert "Техкарт пока нет" in texts(say(flow, STAFF_ASSEMBLE))
+    assert "Букетов пока нет" in texts(say(flow, STAFF_ASSEMBLE))
     rose = db.save_product(Product(0, "Кения", "Цветы", price=250, min_stock=10))
     db.add_supply("База", [(rose, 30, 80)], None, NOW)
     recipe = db.save_recipe(Recipe(0, "Классика", 3500, items=[(rose, 15)]))

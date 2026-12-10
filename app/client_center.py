@@ -659,8 +659,8 @@ class ClientCenter(QDialog):
         self.single_check.setChecked(self._item.single)
         linked = self._item.recipe_id is not None
         self.single_check.setEnabled(not linked)  # у собранных по техкарте наличие считается само
-        self.single_check.setToolTip("Собирается по техкарте: в боте видно, пока есть собранные "
-                                     "(«🛒 Продажи» → «📋 Техкарты» → «💐 Собрать»)" if linked else "")
+        self.single_check.setToolTip("Собранный букет: в боте видно, пока есть собранные "
+                                     "(«🛒 Продажи» → «💐 Сборка букетов»)" if linked else "")
         self._set_item_photo(self._item.photo)
         self.delete_item_btn.setEnabled(bool(self._item.id))
         self.save_item_btn.setText("💾 Сохранить" if self._item.id else "💾 Добавить на витрину")

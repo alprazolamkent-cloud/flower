@@ -184,7 +184,7 @@ def parse(db, rows: list[list]) -> tuple[list[ImportRow], list[str]]:
         problems.append(f"С нулевым остатком — {zero}: не загружаю (закончились или старые).")
     if ready:
         problems.append(f"Собранных букетов из Hoog («Букет 20», «Бокс 13») — {ready}: не загружаю, их состава нет. "
-                        "Продавайте их как «✏️ Своя позиция» или соберите заново через «📋 Техкарты».")
+                        "Продавайте их как «✏️ Своя позиция» или соберите заново через «💐 Сборка букетов».")
     if summed:
         problems.append(f"Одинаковых названий под разными номерами Hoog — {summed}: остатки сложил.")
     if "category" not in columns and seen:

@@ -957,7 +957,7 @@ class RecipeDialog(QDialog):
     def __init__(self, parent, db, recipe: Recipe):
         super().__init__(parent)
         self.db, self.recipe = db, recipe
-        self.setWindowTitle("Новая техкарта" if not recipe.id else "Техкарта")
+        self.setWindowTitle("Букет — состав и цена")
         self.resize(640, 520)
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -1021,6 +1021,105 @@ class RecipeDialog(QDialog):
             return
         if self.photo.changed:
             self.db.set_photo("recipe", r.id, self.photo.photo)
+        super().accept()
+
+
+class NewBouquetDialog(QDialog):
+    """Собрать составной товар на лету: цветы и упаковка → себестоимость и цена сами,
+    цену можно поправить. Сохраняет букет и создаёт штрихкод; сборку делает окно склада."""
+
+    def __init__(self, parent, db):
+        super().__init__(parent)
+        self.db, self.recipe = db, None
+        self.setWindowTitle("＋ Собрать букет")
+        self.resize(660, 580)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.title_edit = QLineEdit()
+        self.title_edit.setPlaceholderText("Название — пусто: назовём по главному цветку")
+        form.addRow("Название:", self.title_edit)
+        self.qty_box = QSpinBox()
+        self.qty_box.setRange(1, 100)
+        self.qty_box.setValue(1)
+        self.qty_box.setSuffix(" шт")
+        form.addRow("Сколько букетов:", self.qty_box)
+        self.price_box = money_box()
+        self.price_box.valueChanged.connect(self._price_edited)
+        form.addRow("Цена продажи:", self.price_box)
+        self.photo = PhotoPicker(None)
+        form.addRow("Фото:", self.photo)
+        self.in_bot = QCheckBox("Добавить на витрину в боте")
+        self.in_bot.setChecked(True)
+        form.addRow(self.in_bot)
+        self.print_label = QCheckBox("После сборки — этикетка со штрихкодом")
+        self.print_label.setChecked(True)
+        form.addRow(self.print_label)
+        layout.addLayout(form)
+        layout.addWidget(_gray("Выберите цветы, зелень и упаковку. Себестоимость и цена посчитаются сами "
+                               "(по наценке из настроек) — цену можно изменить. Цветы спишутся со склада, "
+                               "букет встанет в учёт."))
+        self.lines = LinesEditor(db.products(), with_cost=False)
+        layout.addWidget(self.lines, 1)
+        self.cost_label = QLabel()
+        layout.addWidget(self.cost_label)
+        self._auto_price = False
+        self._manual_price = False
+        self.lines.table.model().rowsInserted.connect(self._update)
+        self.lines.table.model().rowsRemoved.connect(self._update)
+        self.lines.table.cellChanged.connect(self._update)
+        buttons = _buttons(self, "💐 Собрать")
+        layout.addWidget(buttons)
+        self._timer_id = self.startTimer(700)
+        self._update()
+
+    def timerEvent(self, event):  # noqa: N802
+        self._update()
+
+    def _price_edited(self, value: int):
+        if not self._auto_price:
+            self._manual_price = True
+            self._update()
+
+    def _update(self, *args):
+        try:
+            items = self.lines.lines()
+        except AttributeError:  # строка таблицы ещё заполняется
+            return
+        cost = self.db.recipe_cost(Recipe(0, "", items=items)) if items else 0.0
+        if not self._manual_price:
+            markup = price_markup()
+            self._auto_price = True
+            self.price_box.setValue(int(-(-cost * markup // 10) * 10) if cost else 0)
+            self._auto_price = False
+        price = self.price_box.value()
+        margin = 100 * (price - cost) / price if price else 0
+        color = C.green if margin >= 50 else C.orange if margin >= 30 else C.red
+        self.cost_label.setText(f"Себестоимость: <b>{money(round(cost))}</b> · наценка: "
+                                f"<b style='color:{color}'>{money(round(price - cost))} ({margin:.0f} %)</b>")
+
+    def accept(self):
+        items = self.lines.lines()
+        names = {p.id: p for p in self.db.products(active_only=False)}
+        huge = [f"{names[pid].name} × {qty_text(q)} {names[pid].unit}" for pid, q in items
+                if pid in names and q > 100]
+        if huge and not _confirm(self, "Собрать букет", "Столько на ОДИН букет?\n• " + "\n• ".join(huge)
+                                 + "\n\nПроверьте: может, в количество вписали цену."):
+            return
+        title = self.title_edit.text().strip()
+        if not title and items:
+            main_pid, main_qty = max(items, key=lambda x: self.db._avg_cost(x[0]) * x[1])
+            p = names.get(main_pid)
+            title = f"{p.name} × {qty_text(main_qty)}" if p else "Букет"
+        self.recipe = Recipe(0, title, self.price_box.value(), items=items, in_bot=self.in_bot.isChecked())
+        try:
+            self.recipe.id = self.db.save_recipe(self.recipe)
+        except UserError as e:
+            QMessageBox.warning(self, "Собрать букет", str(e))
+            return
+        self.db.ensure_code("recipe", self.recipe.id)  # штрихкод — сразу
+        if self.photo.changed:
+            self.db.set_photo("recipe", self.recipe.id, self.photo.photo)
+        self.killTimer(self._timer_id)
         super().accept()
 
 
@@ -1103,7 +1202,7 @@ class AssembleDialog(QDialog):
         self.short.setWordWrap(True)
         layout.addWidget(self.short)
         layout.addWidget(_gray("Цветы и упаковка спишутся со склада сейчас. Букет появится на витрине "
-                               + ("и в ботах." if recipe.in_bot else "(в ботах не показывается — так в техкарте).")))
+                               + ("и в ботах." if recipe.in_bot else "(в ботах не показывается).")))
         layout.addWidget(_buttons(self, "💐 Собрал"))
         self.qty_box.valueChanged.connect(self._show)
         self._show()
@@ -2047,7 +2146,7 @@ class StockWindow(QDialog):
         self.tabs.addTab(self._sale_tab(), "🛒 Продажа")
         self.tabs.addTab(self._stock_tab(), "📦 Остатки")
         self.tabs.addTab(self._supplies_tab(), "🚚 Поставки")
-        self.tabs.addTab(self._recipes_tab(), "📋 Техкарты")
+        self.tabs.addTab(self._recipes_tab(), "💐 Сборка букетов")
         self.analytics_index = self.tabs.addTab(scrollable(self._analytics_tab()), "📊 Аналитика")  # узкое окно — прокрутка
         layout.addWidget(self.tabs, 1)
         self.tabs.currentChanged.connect(lambda _: self.refresh())
@@ -2089,7 +2188,7 @@ class StockWindow(QDialog):
         self.tabs.setTabVisible(self.analytics_index, self.admin)
         for widget in (self.add_product_btn, self.edit_product_btn, self.count_btn, self.archive_btn, self.import_btn,
                        self.inventory_btn,
-                       self.add_recipe_btn, self.edit_recipe_btn, self.archive_recipe_btn, self.promo_btn):
+                       self.edit_recipe_btn, self.archive_recipe_btn, self.promo_btn):
             widget.setVisible(self.admin)
         page = self.tabs.currentIndex()
         if page == 0:
@@ -2963,41 +3062,44 @@ class StockWindow(QDialog):
     def _recipes_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.addWidget(_gray("Техкарта — из чего собирается букет. «💐 Собрать» — цветы и упаковка списываются "
-                               "со склада сразу, букет встаёт на витрину (и в боты). Продали — со склада второй раз "
-                               "не списывается. Не собирали заранее — спишется при продаже."))
+        layout.addWidget(_gray("«＋ Собрать букет» — выбираете цветы и упаковку, себестоимость и цена считаются сами "
+                               "(цену можно поправить). Цветы списываются со склада сразу, букет встаёт в учёт и на "
+                               "витрину, штрихкод печатается сразу. «🔧 Разобрать» — цветы возвращаются на склад."))
         self.recipes_table = DataTable(["Букет", "Состав", "Цена", "На витрине", "Себестоимость", "Наценка"], stretch=1,
                                        wrap=True)
         self.recipes_table.itemDoubleClicked.connect(self._recipe_double_clicked)
         layout.addWidget(self.recipes_table, 1)
         actions_box, admin_box = flow_policy(QWidget()), flow_policy(QWidget())
         buttons = FlowLayout(actions_box)
-        assemble_btn = QPushButton("💐 Собрать на витрину")
+        self.new_bouquet_btn = QPushButton("＋ Собрать букет")
+        primary(self.new_bouquet_btn)
+        self.new_bouquet_btn.setToolTip("Собрать из цветов и упаковки: себестоимость и цена посчитаются сами")
+        self.new_bouquet_btn.clicked.connect(self._new_bouquet)
+        assemble_btn = QPushButton("💐 Ещё такой же")
         assemble_btn.clicked.connect(self._assemble)
-        disassemble_btn = QPushButton("🔧 Разобрать / пересобрать")
+        disassemble_btn = QPushButton("🔧 Разобрать")
+        disassemble_btn.setToolTip("Компоненты вернутся на склад, испорченное — в списание")
         disassemble_btn.clicked.connect(self._disassemble)
         writeoff_btn = QPushButton("🗑 Списать с витрины")
         writeoff_btn.setToolTip("Готовый букет завял или сломался — списать целиком")
         writeoff_btn.clicked.connect(self._write_off_ready)
+        recipe_labels = QPushButton("🏷 Штрихкод")
+        recipe_labels.setToolTip("Этикетка со штрихкодом на собранный букет — продать сканером")
+        recipe_labels.clicked.connect(lambda: self._labels("recipe", self._selected_recipe_id()))
         history_btn = QPushButton("📜 История")
         history_btn.clicked.connect(self._recipe_history)
+        for b in (self.new_bouquet_btn, assemble_btn, disassemble_btn, writeoff_btn, recipe_labels, history_btn):
+            b.setMinimumHeight(32)
+            buttons.addWidget(b)
         self.promo_btn = QPushButton("🏷 Уценить")
         self.promo_btn.setToolTip("Собранный букет стоит не первый день — скидка, и она сразу видна в ботах")
         self.promo_btn.clicked.connect(self._promo)
-        self.add_recipe_btn = QPushButton("➕ Техкарта")
-        self.add_recipe_btn.clicked.connect(lambda: self._edit_recipe(new=True))
-        self.edit_recipe_btn = QPushButton("✏️ Изменить")
+        self.edit_recipe_btn = QPushButton("✏️ Изменить букет")
         self.edit_recipe_btn.clicked.connect(self._edit_recipe)
         self.archive_recipe_btn = QPushButton("📁 В архив")
         self.archive_recipe_btn.clicked.connect(self._archive_recipe)
-        recipe_labels = QPushButton("🏷 Этикетки")
-        recipe_labels.setToolTip("Этикетка со штрихкодом на собранный букет — продать сканером")
-        recipe_labels.clicked.connect(lambda: self._labels("recipe", self._selected_recipe_id()))
-        for b in (assemble_btn, disassemble_btn, writeoff_btn, history_btn, recipe_labels):
-            b.setMinimumHeight(32)
-            buttons.addWidget(b)
         admin = FlowLayout(admin_box, align_right=True)
-        for b in (self.promo_btn, self.add_recipe_btn, self.edit_recipe_btn, self.archive_recipe_btn):
+        for b in (self.promo_btn, self.edit_recipe_btn, self.archive_recipe_btn):
             b.setMinimumHeight(32)
             admin.addWidget(b)
         row = QHBoxLayout()
@@ -3076,9 +3178,35 @@ class StockWindow(QDialog):
     def _selected_recipe(self) -> Recipe | None:
         rid = self._selected_recipe_id()
         if rid is None:
-            QMessageBox.information(self, "Техкарты", "Выберите техкарту в списке.")
+            QMessageBox.information(self, "Сборка букетов", "Выберите букет в списке.")
             return None
         return self.db.get_recipe(rid)
+
+    def _new_bouquet(self):
+        """Собрать букет на лету: состав → авто-цена → в учёт и на витрину → этикетка со штрихкодом."""
+        if not self.db.products():
+            QMessageBox.information(self, "Сборка букета", "Сначала заведите цветы и упаковку во вкладке «📦 Остатки».")
+            return
+        dialog = NewBouquetDialog(self, self.db)
+        if dialog.exec() != QDialog.Accepted or dialog.recipe is None:
+            return
+        r = dialog.recipe
+        qty, now, shift_id = dialog.qty_box.value(), datetime.now(), self.main.sale_shift_id()
+        short = [f"{self.db.get_product(pid).name}: на складе {qty_text(self.db.stock_of(pid))}, "
+                 f"нужно {qty_text(q * qty)}" for pid, q in r.items if self.db.stock_of(pid) < q * qty]
+        if short and not _confirm(self, "Собрать букет", "По программе не хватает:\n• " + "\n• ".join(short)
+                                  + "\n\nЕсли на самом деле есть — значит, не внесли поставку, остаток уйдёт "
+                                  "в минус. Собрать всё равно?"):
+            return
+        try:
+            self.db.assemble(r.id, qty, self.user_id, shift_id, now)
+        except UserError as e:
+            QMessageBox.warning(self, "Собрать букет", str(e))
+            return
+        self.main.audit("Букет собран на лету", f"{r.title} × {qty} по {money(r.price)}")
+        self._showcase_changed()
+        if dialog.print_label.isChecked():
+            LabelsDialog(self, self.db, "recipe", r.id).exec()
 
     def _edit_recipe(self, new: bool = False):
         if new and not self.db.products():
@@ -3095,7 +3223,7 @@ class StockWindow(QDialog):
         r = self._selected_recipe()
         if r is None:
             return
-        if QMessageBox.question(self, "В архив", f"Убрать техкарту «{r.title}»?",
+        if QMessageBox.question(self, "В архив", f"Убрать букет «{r.title}» из списка?",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             self.db.archive_recipe(r.id)
             self.main.audit("Техкарта в архиве", r.title)

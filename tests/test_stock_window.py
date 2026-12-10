@@ -467,3 +467,37 @@ def test_freshness_price_rise_and_promo(main, db, monkeypatch):
     db.add_sale([CartLine(recipe.title, 2, 2320, recipe_id=recipe.id)], "card", None, None, now)
     assert db.get_recipe(recipe.id).promo_price is None
     assert next(i for i in db.showcase() if i.recipe_id == recipe.id).price == 2900
+
+
+def test_new_bouquet_on_the_fly(main, db, monkeypatch):
+    """Сборка на лету без техкарты: состав → авто-цена (правим) → учёт + витрина бота + этикетка → разборка."""
+    from app.stock_window import NewBouquetDialog
+    main.user = db.add_user("florist", "Анна", "1", is_admin=False)  # сотрудник, не админ
+    w = StockWindow(main)
+    rose = next(p for p in db.products() if p.name == "Роза")
+    dlg = NewBouquetDialog(w, db)
+    dlg.lines.add(rose.id, 15)
+    dlg._update()
+    assert dlg.price_box.value() > 0 and "Себестоимость" in dlg.cost_label.text()
+    dlg.price_box.setValue(4000)  # поправили цену вручную — таймер не перезапишет
+    dlg.timerEvent(None)
+    assert dlg.price_box.value() == 4000
+    dlg.title_edit.setText("15 роз на витрину")
+    dlg.accept()
+    assert dlg.recipe is not None and dlg.recipe.id
+    assert db.get_recipe(dlg.recipe.id).barcode  # штрихкод появился сразу
+
+    opened = []
+    monkeypatch.setattr(NewBouquetDialog, "exec", lambda self: QDialog.Accepted)  # без модального окна
+    monkeypatch.setattr(stock_window, "NewBouquetDialog", lambda *a: dlg)
+    monkeypatch.setattr(stock_window.LabelsDialog, "exec", lambda self: opened.append(self))
+    w._new_bouquet()
+    r = db.get_recipe(dlg.recipe.id)
+    assert r.ready == 1 and db.stock_of(rose.id) == 30 - 15
+    [shown] = db.showcase(only_active=True)
+    assert shown.recipe_id == r.id and shown.title == "15 роз на витрину" and shown.price == 4000
+    assert len(opened) == 1  # открылся диалог печати штрихкода
+
+    db.disassemble(r.id, 1, {}, "", main.user.id, None, datetime.now())  # разобрали — цветы вернулись
+    assert db.stock_of(rose.id) == 30 and db.ready_of(r.id) == 0
+    w.deleteLater()

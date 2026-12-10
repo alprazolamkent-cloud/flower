@@ -345,7 +345,7 @@ def fresh_text(ctx: BotContext, limit: int = 10) -> str:
     if standing:
         lines.append("💐 Собранные стоят не первый день: " + ", ".join(
             f"{r.title} × {qty_text(r.ready)} ({d} дн.)" + (" 🔥 уценён" if r.sell_price != r.price else "")
-            for r, d in standing) + " — уценить: «📋 Техкарты» → «🏷 Уценить»")
+            for r, d in standing) + " — уценить: «💐 Сборка букетов» → «🏷 Уценить»")
     return "\n".join(lines)
 
 
