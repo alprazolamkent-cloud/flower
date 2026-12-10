@@ -1092,10 +1092,13 @@ class NewBouquetDialog(QDialog):
             self.price_box.setValue(int(-(-cost * markup // 10) * 10) if cost else 0)
             self._auto_price = False
         price = self.price_box.value()
-        margin = 100 * (price - cost) / price if price else 0
-        color = C.green if margin >= 50 else C.orange if margin >= 30 else C.red
-        self.cost_label.setText(f"Себестоимость: <b>{money(round(cost))}</b> · наценка: "
-                                f"<b style='color:{color}'>{money(round(price - cost))} ({margin:.0f} %)</b>")
+        if getattr(self.parent(), "admin", True):
+            margin = 100 * (price - cost) / price if price else 0
+            color = C.green if margin >= 50 else C.orange if margin >= 30 else C.red
+            self.cost_label.setText(f"Себестоимость: <b>{money(round(cost))}</b> · наценка: "
+                                    f"<b style='color:{color}'>{money(round(price - cost))} ({margin:.0f} %)</b>")
+        else:  # как и в списке букетов, себестоимость и наценка — только администратору
+            self.cost_label.setText(f"Сумма за букет: <b>{money(price)}</b>" if items else "")
 
     def accept(self):
         items = self.lines.lines()
@@ -1104,6 +1107,14 @@ class NewBouquetDialog(QDialog):
                 if pid in names and q > 100]
         if huge and not _confirm(self, "Собрать букет", "Столько на ОДИН букет?\n• " + "\n• ".join(huge)
                                  + "\n\nПроверьте: может, в количество вписали цену."):
+            return
+        qty = self.qty_box.value()  # нехватку проверяем ДО сохранения: иначе отмена оставит пустой букет
+        short = [f"{names[pid].name}: на складе {qty_text(self.db.stock_of(pid))} {names[pid].unit}, "
+                 f"нужно {qty_text(q * qty)} {names[pid].unit}"
+                 for pid, q in items if pid in names and self.db.stock_of(pid) < q * qty]
+        if short and not _confirm(self, "Собрать букет", "По программе не хватает:\n• " + "\n• ".join(short)
+                                  + "\n\nЕсли на самом деле есть — значит, не внесли поставку, остаток уйдёт "
+                                  "в минус. Собрать всё равно?"):
             return
         title = self.title_edit.text().strip()
         if not title and items:
@@ -3187,17 +3198,11 @@ class StockWindow(QDialog):
         if not self.db.products():
             QMessageBox.information(self, "Сборка букета", "Сначала заведите цветы и упаковку во вкладке «📦 Остатки».")
             return
-        dialog = NewBouquetDialog(self, self.db)
+        dialog = NewBouquetDialog(self, self.db)  # нехватку и «слишком много» проверяет сам диалог до записи
         if dialog.exec() != QDialog.Accepted or dialog.recipe is None:
             return
         r = dialog.recipe
         qty, now, shift_id = dialog.qty_box.value(), datetime.now(), self.main.sale_shift_id()
-        short = [f"{self.db.get_product(pid).name}: на складе {qty_text(self.db.stock_of(pid))}, "
-                 f"нужно {qty_text(q * qty)}" for pid, q in r.items if self.db.stock_of(pid) < q * qty]
-        if short and not _confirm(self, "Собрать букет", "По программе не хватает:\n• " + "\n• ".join(short)
-                                  + "\n\nЕсли на самом деле есть — значит, не внесли поставку, остаток уйдёт "
-                                  "в минус. Собрать всё равно?"):
-            return
         try:
             self.db.assemble(r.id, qty, self.user_id, shift_id, now)
         except UserError as e:

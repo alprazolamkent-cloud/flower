@@ -478,7 +478,7 @@ def test_new_bouquet_on_the_fly(main, db, monkeypatch):
     dlg = NewBouquetDialog(w, db)
     dlg.lines.add(rose.id, 15)
     dlg._update()
-    assert dlg.price_box.value() > 0 and "Себестоимость" in dlg.cost_label.text()
+    assert dlg.price_box.value() > 0 and "Себестоимость" not in dlg.cost_label.text()  # сотруднику — без себестоимости
     dlg.price_box.setValue(4000)  # поправили цену вручную — таймер не перезапишет
     dlg.timerEvent(None)
     assert dlg.price_box.value() == 4000
@@ -500,4 +500,27 @@ def test_new_bouquet_on_the_fly(main, db, monkeypatch):
 
     db.disassemble(r.id, 1, {}, "", main.user.id, None, datetime.now())  # разобрали — цветы вернулись
     assert db.stock_of(rose.id) == 30 and db.ready_of(r.id) == 0
+    w.deleteLater()
+
+
+def test_new_bouquet_cancel_shortage_leaves_nothing(main, db, monkeypatch):
+    """Отказ на предупреждении о нехватке — букет и штрихкод в базу НЕ пишутся."""
+    from app.stock_window import NewBouquetDialog
+    w = StockWindow(main)
+    rose = next(p for p in db.products() if p.name == "Роза")
+    before_recipes = len(db.recipes())
+    dlg = NewBouquetDialog(w, db)
+    dlg.lines.add(rose.id, 999)  # на складе всего 30
+    monkeypatch.setattr(stock_window, "_confirm", lambda *a: False)  # «Нет» на нехватке
+    dlg.accept()
+    assert dlg.result() != QDialog.Accepted and dlg.recipe is None
+    assert len(db.recipes()) == before_recipes and db.stock_of(rose.id) == 30
+
+    dlg.qty_box.setValue(1)
+    dlg.lines.table.model().removeRows(0, dlg.lines.table.model().rowCount())
+    dlg.lines.add(rose.id, 15)
+    dlg._update()
+    assert "Себестоимость" in dlg.cost_label.text()  # админу себестоимость видна
+    dlg.accept()
+    assert dlg.result() == QDialog.Accepted and dlg.recipe is not None
     w.deleteLater()
