@@ -299,3 +299,35 @@ def test_supply_from_phone(db):
                               {f"apply_{rose.id}": "on", f"price_{rose.id}": "390"}, cookies)
     assert status == 303
     assert db.products()[0].price == 390  # новая цена продажи применилась
+
+
+def test_bouquets_on_site(db):
+    app = WebApp(db, sale_shift_id=lambda: None)
+    cookies = login(app)  # anna — не админ
+    rose = db.products()[0]
+    db.add_supply("База", [(rose.id, 30, 80)], None, NOW)
+    _, _, body = app.handle("GET", "/bouquets", {}, cookies)
+    assert "Букетов пока нет" in body.decode()
+    app.handle("POST", "/bouquets/add", {"id": str(rose.id)}, cookies)
+    _, _, body = app.handle("GET", "/bouquets/new", {}, cookies)
+    assert "Себестоимость" not in body.decode()  # сотруднику — без себестоимости
+    status, headers, _ = app.handle("POST", "/bouquets/create",
+                                    {"title": "15 роз", "price": "2500", "qty": "1", "in_bot": "1",
+                                     "qty_0": "15"}, cookies)
+    assert status == 303
+    [r] = db.recipes()
+    assert r.title == "15 роз" and r.ready == 1 and r.in_bot
+    assert db.stock_of(rose.id) == 15
+    [shown] = db.showcase(only_active=True)
+    assert shown.title == "15 роз" and shown.price == 2500
+
+    # этикетка со штрихкодом — HTML для печати из браузера
+    status, headers, body = app.handle("GET", "/label", {"kind": "recipe", "id": str(r.id)}, cookies)
+    assert status == 200 and "class=\"label\"" in body.decode() and "2 500 ₽" in body.decode()
+
+    # ещё один такой же, потом разобрали — цветы вернулись
+    app.handle("POST", "/bouquets/assemble", {"id": str(r.id), "qty": "1"}, cookies)
+    assert db.ready_of(r.id) == 2 and db.stock_of(rose.id) == 0
+    app.handle("POST", "/bouquets/disassemble", {"id": str(r.id), "qty": "2"}, cookies)
+    assert db.ready_of(r.id) == 0 and db.stock_of(rose.id) == 30
+    assert not db.showcase(only_active=True)  # витрина бота скрылась, когда букетов не осталось

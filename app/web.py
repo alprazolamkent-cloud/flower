@@ -13,9 +13,11 @@ from . import order_ops
 from .client_bot import QR_FILE, client_settings
 from .db import ORDER_STATUS, Database, ShowcaseItem, User, UserError
 from .delivery_dialog import money
+from .labels import Label, labels_html
 from .loyalty import norm_phone
 from .photos import shrink
-from .stock import PAYMENTS, CartLine, StockError, qty_text
+from .stock import PAYMENTS, CartLine, Recipe, StockError, qty_text
+from .stock_settings import price_markup
 
 SESSION_HOURS = 12
 COOKIE = "aloflorist_session"
@@ -85,6 +87,8 @@ input[type=file] {{ padding: 8px 0; }}
 form.inline {{ display: inline; }}
 td.qty form {{ display: flex; align-items: center; gap: 4px; }}
 details summary {{ padding: 8px 0; color: #d63384; cursor: pointer; }}
+input.tiny {{ width: 64px; margin-bottom: 0; padding: 6px 8px; }}
+label {{ display: block; margin-bottom: 10px; font-size: 15px; }}
 </style></head><body>{body}</body></html>"""
 
 
@@ -116,6 +120,7 @@ class WebApp:
         self.sessions: dict[str, tuple[User, datetime]] = {}  # токен → (сотрудник, действует до)
         self.carts: dict[str, dict] = {}  # токен → корзина продажи
         self.supply_carts: dict[str, dict] = {}  # токен → приёмка поставки: поставщик и строки
+        self.bouquet_builds: dict[str, list[dict]] = {}  # токен → состав собираемого букета [{id, qty}]
 
     # ----- сессии -----
 
@@ -191,6 +196,22 @@ class WebApp:
             return self._supply_finish(user, form, cookies)
         if path == "/supply/prices" and method == "POST":
             return self._supply_prices(user, form)
+        if path == "/bouquets":
+            return 200, {}, _page("Сборка букетов", self._bouquets_page(user, form))
+        if path == "/bouquets/new":
+            return 200, {}, _page("Новый букет", self._bouquet_new_page(user, form, cookies))
+        if path == "/bouquets/add" and method == "POST":
+            return self._bouquet_add(form, cookies)
+        if path == "/bouquets/update" and method == "POST":
+            return self._bouquet_update(form, cookies)
+        if path == "/bouquets/create" and method == "POST":
+            return self._bouquet_create(user, form, cookies)
+        if path == "/bouquets/assemble" and method == "POST":
+            return self._bouquet_assemble(user, form)
+        if path == "/bouquets/disassemble" and method == "POST":
+            return self._bouquet_disassemble(user, form)
+        if path == "/label":
+            return self._label_page(user, form)
         if path == "/showcase":
             return 200, {}, _page("Витрина", self._showcase_page(user, form))
         if path == "/showcase/add" and method == "POST":
@@ -225,7 +246,8 @@ class WebApp:
         unread = self.db.client_unread()
         return (f'<header><b>🌸</b>{tab("/", "Доставки", "deliveries")}'
                 f'{tab("/orders", f"Заказы ({open_orders})" if open_orders else "Заказы", "orders")}'
-                f'{tab("/sell", "Продажа", "sell")}{tab("/supply", "Поставка", "supply")}'
+                f'{tab("/sell", "Продажа", "sell")}{tab("/bouquets", "Сборка", "bouquets")}'
+                f'{tab("/supply", "Поставка", "supply")}'
                 f'{tab("/showcase", "Витрина", "showcase")}'
                 f'{tab("/chats", f"Чаты ({unread})" if unread else "Чаты", "chats")}'
                 f'{tab("/stock", "Склад", "stock")}{tab("/reports", "Отчёты", "reports")}'
@@ -681,6 +703,240 @@ class WebApp:
                      + ('<div class="gray">Показаны первые 150 — уточните поиск.</div>' if truncated else "")
                      + "</div></main>")
         return "".join(parts)
+
+    # ----- сборка букетов -----
+
+    def _bouquets_page(self, user: User, form: dict) -> str:
+        recipes = self.db.recipes()
+        used = {pid for r in recipes for pid, _ in r.items}
+        names = {p.id: p for p in self.db.products(active_only=False, ids=used)}
+        cards = []
+        for r in recipes:
+            parts = ", ".join(f"{names[pid].name} × {qty_text(q)}" for pid, q in r.items if pid in names)
+            cost = sum(q * names[pid].avg_cost for pid, q in r.items if pid in names)
+            cost_line = (f'<div class="gray">Себестоимость {money(round(cost))}</div>' if user.is_admin else "")
+            price = f"{money(r.price)}" + (f" → <b>🔥 {money(r.sell_price)}</b>" if r.sell_price != r.price else "")
+            in_bot = "" if r.in_bot else ' <span class="gray">(не на витрине бота)</span>'
+            label_link = f'<a class="btn" href="/label?kind=recipe&id={r.id}" target="_blank">🏷 Штрихкод</a>'
+            if r.ready > 0:
+                cards.append(f'''<div class="card"><b>💐 {_esc(r.title)}</b> — {price}{in_bot}{cost_line}
+<div class="addr">{_esc(parts)}</div>
+<div class="gray">Готово: <b>{qty_text(r.ready)} шт</b></div>
+<div class="row">
+<form method="post" action="/bouquets/assemble"><input type="hidden" name="id" value="{r.id}">
+<input name="qty" type="number" inputmode="numeric" min="1" value="1" class="tiny">
+<button class="mini">💐 Ещё</button></form>
+<form method="post" action="/bouquets/disassemble"><input type="hidden" name="id" value="{r.id}">
+<input name="qty" type="number" inputmode="numeric" min="1" max="{int(r.ready)}" value="1" class="tiny">
+<button class="mini">🔧 Разобрать</button></form>
+{label_link}</div></div>''')
+            else:
+                cards.append(f'''<div class="card"><b>💐 {_esc(r.title)}</b> — {price}{in_bot}{cost_line}
+<div class="addr">{_esc(parts)}</div><div class="gray">Собранных сейчас нет.</div>
+<div class="row">
+<form method="post" action="/bouquets/assemble"><input type="hidden" name="id" value="{r.id}">
+<input name="qty" type="number" inputmode="numeric" min="1" value="1" class="tiny">
+<button class="mini">💐 Собрать</button></form>
+{label_link}</div></div>''')
+        if not cards:
+            cards.append('<div class="card">Букетов пока нет — соберите первый.</div>')
+        ok = f'<div class="card">✅ { _esc(form["ok"]) }</div>' if form.get("ok") else ""
+        return (self._header(user, "bouquets") + f'<main>{ok}'
+                '<div class="row"><a class="btn del" href="/bouquets/new">＋ Собрать букет</a></div>'
+                f'{"".join(cards)}</main>')
+
+    def _bouquet_add(self, form: dict, cookies: dict) -> tuple[int, dict, bytes]:
+        try:
+            pid = int(form.get("id", "0"))
+        except ValueError:
+            return _redirect("/bouquets/new")
+        build = self.bouquet_builds.setdefault(cookies.get(COOKIE, ""), [])
+        for entry in build:
+            if entry["id"] == pid:
+                entry["qty"] += 1
+                break
+        else:
+            build.append({"id": pid, "qty": 1})
+        query = form.get("q", "").strip()
+        return _redirect("/bouquets/new" + ("?q=" + quote(query) if query else ""))
+
+    def _bouquet_update(self, form: dict, cookies: dict) -> tuple[int, dict, bytes]:
+        build = self.bouquet_builds.get(cookies.get(COOKIE, ""), [])
+        kept = []
+        for i, entry in enumerate(build):
+            if form.get(f"drop_{i}"):
+                continue
+            try:
+                entry["qty"] = float(form.get(f"qty_{i}", entry["qty"]) or 0)
+            except ValueError:
+                pass
+            if entry["qty"] > 0:
+                kept.append(entry)
+        self.bouquet_builds[cookies.get(COOKIE, "")] = kept
+        return _redirect("/bouquets/new")
+
+    def _shortages_text(self, items: list[tuple[int, float]], qty: int) -> list[str]:
+        names = {p.id: p for p in self.db.products(active_only=False)}
+        out = []
+        for pid, q in items:
+            p = names.get(pid)
+            if p is not None and self.db.stock_of(pid) < q * qty:
+                out.append(f"{p.name}: на складе {qty_text(self.db.stock_of(pid))} {p.unit}, "
+                           f"нужно {qty_text(q * qty)} {p.unit}")
+        return out
+
+    def _bouquet_create(self, user: User, form: dict, cookies: dict) -> tuple[int, dict, bytes]:
+        token = cookies.get(COOKIE, "")
+        self._bouquet_update(form, cookies)
+        build = self.bouquet_builds.get(token, [])
+        if not build:
+            return _redirect("/bouquets/new")
+        items = [(e["id"], e["qty"]) for e in build]
+        try:
+            qty = max(1, int(form.get("qty", "1") or 1))
+            price = int(form.get("price", "0") or 0)
+        except ValueError:
+            return self._error_page(user, "Проверьте числа в форме.", "/bouquets/new")
+        names = {p.id: p for p in self.db.products(active_only=False)}
+        cost = sum(q * names[pid].avg_cost for pid, q in items if pid in names)
+        if price <= 0:
+            price = int(-(-cost * price_markup() // 10) * 10)
+        title = form.get("title", "").strip()
+        if not title:
+            main_pid, main_qty = max(items, key=lambda x: self.db._avg_cost(x[0]) * x[1])
+            title = f"{names[main_pid].name} × {qty_text(main_qty)}" if main_pid in names else "Букет"
+        in_bot = bool(form.get("in_bot"))
+        short = self._shortages_text(items, qty)
+        if short and not form.get("confirm"):
+            hidden = (f'<input type="hidden" name="price" value="{price}">'
+                      f'<input type="hidden" name="title" value="{_esc(title)}">'
+                      f'<input type="hidden" name="qty" value="{qty}">'
+                      + ('<input type="hidden" name="in_bot" value="1">' if in_bot else ""))
+            body = (f'{self._header(user, "bouquets")}<main><div class="card"><b>Не хватает на складе:</b>'
+                    + "".join(f"<div>• {_esc(s)}</div>" for s in short)
+                    + '<div class="gray">Если на самом деле есть — не внесли поставку, остаток уйдёт в минус.</div>'
+                    f'<form method="post" action="/bouquets/create">{hidden}'
+                    '<input type="hidden" name="confirm" value="1">'
+                    '<div class="row"><button class="del">Собрать всё равно</button></div></form>'
+                    '<div class="row"><a class="btn" href="/bouquets/new">← Вернуться</a></div></div></main>')
+            return 200, {}, _page("Сборка букета", body)
+        recipe = Recipe(0, title, price, items=items, in_bot=in_bot)
+        try:
+            recipe.id = self.db.save_recipe(recipe)
+            self.db.assemble(recipe.id, qty, user.id,
+                             self.sale_shift_id() if self.sale_shift_id else None, datetime.now())
+        except (UserError, StockError) as e:
+            return self._error_page(user, str(e), "/bouquets/new")
+        self.db.ensure_code("recipe", recipe.id)
+        self.db.log_action(user, "Букет собран на сайте", f"{title} × {qty} по {money(price)}")
+        self.bouquet_builds.pop(token, None)
+        if self.on_change:
+            self.on_change()
+        return _redirect(f"/bouquets?ok=Собрано: {quote(title)} × {qty}")
+
+    def _bouquet_assemble(self, user: User, form: dict) -> tuple[int, dict, bytes]:
+        try:
+            rid = int(form.get("id", "0"))
+            qty = max(1, int(form.get("qty", "1") or 1))
+        except ValueError:
+            return _redirect("/bouquets")
+        r = self.db.get_recipe(rid)
+        if r is None:
+            return _redirect("/bouquets")
+        short = self._shortages_text(r.items, qty)
+        if short and not form.get("confirm"):
+            body = (f'{self._header(user, "bouquets")}<main><div class="card"><b>Не хватает на складе:</b>'
+                    + "".join(f"<div>• {_esc(s)}</div>" for s in short)
+                    + f'<form method="post" action="/bouquets/assemble"><input type="hidden" name="id" value="{rid}">'
+                    f'<input type="hidden" name="qty" value="{qty}"><input type="hidden" name="confirm" value="1">'
+                    '<div class="row"><button class="del">Собрать всё равно</button></div></form>'
+                    '<div class="row"><a class="btn" href="/bouquets">← Назад</a></div></div></main>')
+            return 200, {}, _page("Сборка букета", body)
+        try:
+            self.db.assemble(rid, qty, user.id, self.sale_shift_id() if self.sale_shift_id else None,
+                             datetime.now())
+        except (UserError, StockError) as e:
+            return self._error_page(user, str(e), "/bouquets")
+        self.db.log_action(user, "Букет собран на сайте", f"{r.title} × {qty}")
+        if self.on_change:
+            self.on_change()
+        return _redirect(f"/bouquets?ok=Собрано: {quote(r.title)} × {qty}")
+
+    def _bouquet_disassemble(self, user: User, form: dict) -> tuple[int, dict, bytes]:
+        try:
+            rid = int(form.get("id", "0"))
+            qty = float(form.get("qty", "1") or 1)
+            r = self.db.get_recipe(rid)
+            if r is None:
+                return _redirect("/bouquets")
+            self.db.disassemble(rid, qty, {}, "", user.id,
+                                self.sale_shift_id() if self.sale_shift_id else None, datetime.now())
+        except (ValueError, UserError, StockError) as e:
+            return self._error_page(user, str(e), "/bouquets")
+        self.db.log_action(user, "Букет разобран на сайте", f"{r.title} × {qty_text(qty)} → на склад")
+        if self.on_change:
+            self.on_change()
+        return _redirect(f"/bouquets?ok=Разобрано: {quote(r.title)} — цветы на складе")
+
+    def _bouquet_new_page(self, user: User, form: dict, cookies: dict) -> str:
+        build = self.bouquet_builds.get(cookies.get(COOKIE, ""), [])
+        parts = [self._header(user, "bouquets"), "<main>"]
+        if build:
+            names = {p.id: p for p in self.db.products(active_only=False, ids=[e["id"] for e in build])}
+            cost = sum(e["qty"] * names[e["id"]].avg_cost for e in build if e["id"] in names)
+            suggested = int(-(-cost * price_markup() // 10) * 10) if cost else 0
+            rows = "".join(
+                f'<tr><td>{_esc(names[e["id"]].name)}</td>'
+                f'<td><input name="qty_{i}" type="number" inputmode="decimal" min="0" step="any" '
+                f'value="{e["qty"]:g}"></td>'
+                f'<td><button class="mini" name="drop_{i}" value="1">✕</button></td></tr>'
+                for i, e in enumerate(build) if e["id"] in names)
+            cost_line = (f'<div class="gray">Себестоимость: {money(round(cost))} · предложена цена по наценке '
+                         "— можно изменить.</div>" if user.is_admin else "")
+            parts.append(f'<div class="card"><b>🌸 Новый букет</b>'
+                         '<form method="post" action="/bouquets/update">'
+                         f'<table>{rows}</table><button class="mini">Обновить количество</button></form>'
+                         f'{cost_line}<form method="post" action="/bouquets/create">'
+                         '<input name="title" placeholder="Название (пусто — по главному цветку)">'
+                         f'<input name="price" type="number" inputmode="numeric" min="0" value="{suggested}" '
+                         'placeholder="Цена продажи, ₽">'
+                         '<input name="qty" type="number" inputmode="numeric" min="1" value="1" '
+                         'placeholder="Сколько букетов">'
+                         '<label><input type="checkbox" name="in_bot" checked> На витрину в боте</label>'
+                         '<button class="del">💐 Собрать (штрихкод — в списке)</button></form></div>')
+        else:
+            parts.append('<div class="card"><b>＋ Сборка букета</b>'
+                         '<div class="gray">Добавьте цветы и упаковку кнопками «＋» ниже — появится форма '
+                         'названия и цены.</div></div>')
+        query = form.get("q", "")
+        needle = query.strip().casefold()
+        found = [p for p in self.db.products() if not needle or needle in p.name.casefold()]
+        rows = "".join(
+            f'<tr><td>{_esc(p.name)}<div class="gray">остаток {qty_text(p.stock)} {p.unit}</div></td>'
+            f'<td><form method="post" action="/bouquets/add">'
+            f'<input type="hidden" name="id" value="{p.id}">'
+            f'<input type="hidden" name="q" value="{_esc(query)}">'
+            f'<button class="mini">＋</button></form></td></tr>'
+            for p in found[:150])
+        parts.append(f'<div class="card"><form method="get" action="/bouquets/new">'
+                     f'<input name="q" value="{_esc(query)}" placeholder="Поиск товара"></form>'
+                     f"<table>{rows}</table></div>"
+                     '<div class="row"><a class="btn" href="/bouquets">← К списку букетов</a></div></main>')
+        return "".join(parts)
+
+    def _label_page(self, user: User, form: dict) -> tuple[int, dict, bytes]:
+        try:
+            if form.get("kind") != "recipe":
+                raise ValueError
+            r = self.db.get_recipe(int(form.get("id", "0")))
+            copies = max(1, min(int(form.get("copies", "1") or 1), 50))
+        except ValueError:
+            return 404, {"Content-Type": "text/plain; charset=utf-8"}, b"not found"
+        if r is None:
+            return 404, {"Content-Type": "text/plain; charset=utf-8"}, b"not found"
+        code = r.barcode or self.db.ensure_code("recipe", r.id)
+        page = labels_html([Label(r.title, code, r.sell_price, copies)], "thermal")
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, page.encode("utf-8")
 
     # ----- приёмка поставки -----
 
